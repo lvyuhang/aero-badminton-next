@@ -983,7 +983,18 @@ function player(home=false){
   ell(a,jersey,0,-.44,0,.089,.213,.08);
   let b=segment(root,skin,[[0,.05],[.29,.056],[.85,.036],[1,.031]]);
   segment(b,s===-1?shorts:ink,[[.69,.045],[.87,.041]]);
-  let hand=ell(root,skin,0,0,0,.05,.062,.059);
+  let hand;
+  if(s===-1){
+   // Origin at the centre of the grip, Y along the handle.
+   hand=group(root);
+   ell(hand,skin,.014,0,-.011,.042,.058,.041);
+   for(let j=0;j<4;j++){
+    let finger=ell(hand,skin,-.015,.041-j*.026, .011,.032,.014,.022);
+    finger.rotation.z=j===0?-.32:-.13
+   }
+   ell(hand,skin,.017,.018,.029,.019,.039,.019).rotation.z=.62;
+   bake(hand)
+  }else hand=ell(root,skin,0,0,0,.05,.062,.059);
   arms.push({a,b,hand,joint:ell(root,skin,0,0,0,.05,.049,.05)});
   let thigh=segment(root,skin,[[0,.095],[.53,.1],[.94,.073],[1,.063]]);
   segment(thigh,shorts,[[0,.102],[.34,.115],[.635,.104]]);
@@ -1047,10 +1058,56 @@ function swingArc(from,to,amount){
  if(a<.001||a>pi-.001)return from.lerp(to,amount).normalize();
  return from.multiplyScalar(sin((1-amount)*a)/sin(a)).addScaledVector(to,sin(amount*a)/sin(a))
 }
+// Solve only the impact pose backwards. Travel there from the shoulder
+// outwards, with a separate release curve for each link of the chain.
+function throwArm(shoulder,contact,grip,t,hand,elbow,shaft,weight,power){
+ // Aim in the landing frame. During diagonal jumps the torso can still
+ // travel half a metre while the forearm is unfolding.
+ const target=contact.clone().sub(shoulder);
+ const predicted=contact.clone().add(v(action.tx-me.x,me.root.position.y-.884-action.height,action.tz-me.root.position.z))
+   .sub(v(action.type==='china'?-.09:-.055,.555,.14));
+ target.lerp(predicted,1-sweep(t,-.052,0));
+ const axis=contactAxis(target.clone(),v(.48,.07,-.71),.657,grip);
+ const reach=target.addScaledVector(axis,-grip);
+ const pole=v(-.83,-.18,.42);
+ pole.addScaledVector(reach,-pole.dot(reach)/max(.001,reach.lengthSq()));
+ pole.setLength(sqrt(max(.001,.337**2-reach.lengthSq()*.25)));
+ const u=reach.clone().multiplyScalar(.5).add(pole),f=reach.sub(u);
+ // Lead with a bent elbow while the forearm folds behind the head.
+ const upper=v(-.91,.08,-.54).normalize();
+ swingArc(upper,v(-.39,.79,.48),sweep(t,-.16,-.06));
+ swingArc(upper,u,sweep(t,-.097,-.008));
+ const fore=v(.12,.97,-.18).normalize();
+ swingArc(fore,v(.03,.47,-.88),sweep(t,-.154,-.072));
+ swingArc(fore,f,sweep(t,-.087,-.006));
+ // The handle brakes while the head passes it. Match angular velocity
+ // across impact rather than parking the strings on the shuttle.
+ const load=v(-.23,.93,-.34).normalize();
+ swingArc(load,v(-.24,-.21,-.95),sweep(t,-.185,-.068));
+ const exit=v(.22,-.37,.91).normalize();
+ const a=Math.acos(clamp(load.dot(axis),-1,1)),b=Math.acos(clamp(exit.dot(axis),-1,1));
+ const duration=.067-.012*power,rate=min(39+8*power,2.8*a/duration,2.8*b/.10);
+ const h=unit(1+t/duration),k=unit(t/.10);
+ if(t<0)swingArc(load,axis,h*h*(3-2*h+(h-1)*duration*rate/max(.001,a)));
+ else swingArc(load.copy(axis),exit,k*k*(3-2*k)+k*(1-k)**2*.10*rate/max(.001,b));
+ swingArc(upper,v(.18,-.25,.95),sweep(t,.01,.14));
+ swingArc(fore,v(.76,-.42,.56),sweep(t,.005,.125));
+ hand.lerp(upper.clone().add(fore).multiplyScalar(.337).add(shoulder),weight);
+ elbow.lerp(upper.sub(fore).normalize(),weight);
+ swingArc(shaft,load,weight)
+}
 function pose(time,plan,r=rival){
  const {root,top,head,racketHead,legs,arms}=r,g=r.gait||initGait(r),m=limbMotion(r);
  const after=!plan&&r.follow>0;
- const aim=plan?.point||(after?r.last:null),t=plan?-plan.remain:after?.36-r.follow:-2;
+ const aim=plan?.point||(after?r.last:null);
+ let t=plan?-plan.remain:after?.36-r.follow:-2;
+ if(plan&&r.home&&action?.jump&&aim.y>2.04){
+  if(!pending)t=min(-.08,action.t);
+  else if(swing){
+   const offset=min(-.08,action.t-swing.elapsed)+swing.wind;
+   t+=clamp(offset,-.025,.025)*(1-sweep(swing.elapsed,0,min(.055,swing.wind)))
+  }
+ }
  const high=!!aim&&aim.y>2.04,level=aim?.y||0;
  const ready=high?sweep(t,-.68,-.205):sweep(t,-.32,-.074);
  const release=1-sweep(t,.133,.36),stroke=ready*release*(plan?.blend??1);
@@ -1260,6 +1317,9 @@ function pose(time,plan,r=rival){
   free.lerp(freeShoulder.clone().add(guide).add(lead),openArm);
   freeElbow.lerp(guide.sub(lead).normalize(),openArm)
  }
+ // Keep the captured preparation and recovery on either side of release.
+ const whip=overhead?stroke*sweep(t,-.189,-.107)*(1-sweep(t,.057,.163)):0;
+ if(whip)throwArm(shoulder,localPoint(r,aim),grip,t,hand,elbow,shaft,whip,power);
  // Preserve the measured wind-up; the slicing direction only appears at
  // impact. The hand travels across the strings in opposite directions.
  let kind=after?r.lastKind:(r.home?pending?.k:null);
@@ -1275,7 +1335,9 @@ function pose(time,plan,r=rival){
  adjust(hand,shoulder);adjust(free,freeShoulder);
  racketHead.position.copy(hand).addScaledVector(shaft,grip);
  racketHead.quaternion.setFromUnitVectors(up,shaft);
- racketHead.rotateY((high?-.83:.37)*stroke*(1-sweep(t,-.08,0))+.62*stroke*sweep(t,.008,.127)+brush*.51);
+ const roll=mix(-1.22,.96,sweep(t,-.043,.033));
+ racketHead.rotateY(mix((high?-.83:.37)*stroke*(1-sweep(t,-.08,0))+.62*stroke*sweep(t,.008,.127),roll,whip)+brush*.51);
+ arms[0].hand.quaternion.copy(racketHead.quaternion);
  for(let [i,joint,palm,pole] of [[0,shoulder,hand,elbow],[1,freeShoulder,free,freeElbow]]){
   let a=arms[i];a.hand.position.copy(palm);
   bend(a,joint,palm,pole,.337)
@@ -2025,6 +2087,15 @@ function limbMotion(r){
   m.transfer=ease((t-takeoff)/.078);
   m.shiftX=(a.type==='china'?.082:.048)*preload;
   m.shiftZ=.086*preload;
+  if(a.backPlant){
+   // Render the airborne transfer from take-off. Keep manual movement and
+   // hit tests at the baseline until the player actually commits.
+   const drift=ease((t-takeoff)/-takeoff);
+   const committed=a.commit!=null;
+   const travel=committed?ease((t-a.commit)/-a.commit):0;
+   const amount=committed?1:1-ease(t/landing);
+   m.shiftZ+=(a.tz-a.z)*(drift*amount-travel)
+  }
 
   if(a.type==='china'){
    m.turn=m.load*mix(-1.02,.16,drive);
