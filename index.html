@@ -1052,7 +1052,12 @@ function pose(time,plan,r=rival){
  let yaw=(g.yaw-.149*pump)*(1-m.load)+m.turn;
  if(mc)yaw+=angleDiff(mc.pelvis,yaw)*mc.weight*(outer?.13:.37)*(1-run);
  const turn=clamp(g.yaw*mix(.661,1.04,g.side),-1.49,1.03)*(1-m.load);
+ // Keep the rear shoulder open from the first retreat until the throwing
+ // elbow takes over. Let the recorded swing own the last part of the stroke.
  const coil=g.side*(1-m.load)*(1-stroke);
+ const loadArm=high?stroke*(1-sweep(t,-.24,-.077)):0;
+ const openArm=unit(coil+loadArm);
+ const extend=high?stroke*sweep(t,-.21,-.063)*(1-sweep(t,-.02,.118)):0;
  const low=aim?unit((1.47-level)/1.13)*stroke:0;
  let air=!r.home&&high?max(0,level-2.395)*max(0,1-((t+.011)/.192)**2):0;
  let base=.837+.009*sin(time*3)-.052*run+.044*g.bob*run;
@@ -1082,14 +1087,14 @@ function pose(time,plan,r=rival){
   return {foot,ankle,start,knee:yaw+angleDiff(angle,yaw)*.69+s*.057}
  });
  root.position.set(r.x,hip,r.z);r.pelvis.rotation.y=yaw;
- top.position.y=.015;
+ top.position.y=.015+.017*openArm+.028*extend;
  let torsoYaw=high?mix(outer?-.98:-1.21,outer?.25:.59,push):m.turn*.93+.13*push;
- let tilt=high?mix(-.052,.33,sweep(t,-.112,.116)):.284+.27*low+.105*m.reach;
+ let tilt=high?mix(-.131,.33,sweep(t,-.074,.137)):.284+.27*low+.105*m.reach;
  let bank=high?clamp(-.073-.244*cross,-.228,.092)*(.65+.35*sin(pi*push)):m.bank;
- top.rotation.set(mix(.232+.084*run*cos(turn),tilt,stroke),
+ top.rotation.set(mix(mix(.232+.084*run*cos(turn),.038,g.side),tilt,stroke),
   mix(.06*(1-run)+turn+.116*pump,torsoYaw,stroke),
-  mix(-sin(turn)*.117*run+.029*g.roll*run,bank,stroke),'ZXY');
- if(mc)top.quaternion.slerp(mc.chest,mc.weight*(high?(outer?.49:.69):.87));
+  mix(-sin(turn)*.049*run+.022*g.roll*run,bank,stroke),'ZXY');
+ if(mc)top.quaternion.slerp(mc.chest,mc.weight*(high?(outer?.46:.56):.87));
  skinTorso(r,mc);
  // Stabilise the gaze in court space while the shoulders turn underneath.
  let gaze=localPoint(r,bird.position).sub(head.position.clone().applyEuler(top.rotation));
@@ -1125,7 +1130,7 @@ function pose(time,plan,r=rival){
   bend(l,start,ankle,pole,.445)
  });
  let shoulder=v(-.213,.518,0).applyEuler(top.rotation),freeShoulder=v(.213,.518,0).applyEuler(top.rotation);
- shoulder.y+=.015;freeShoulder.y+=.015;
+ shoulder.y+=top.position.y;freeShoulder.y+=top.position.y;
  if(mc){
   for(let i=0;i<2;i++){
    let anchor=i?freeShoulder:shoulder,j=mc.j,k=13+4*i;
@@ -1139,14 +1144,6 @@ function pose(time,plan,r=rival){
  let free=v(.345,.332-.07*pump,.415-.122*run-.197*pump).applyAxisAngle(up,orient);
  let shaft=v(-.35,.85,.38).normalize().applyAxisAngle(up,orient);
  let elbow=v(-.36,-.86,-.53).applyAxisAngle(up,orient),freeElbow=v(.37,-1,-.51).applyAxisAngle(up,orient);
- // Carry the racket by the rear shoulder while the free arm tracks the bird.
- if(coil>.001){
-  hand.lerp(v(-.34,.695,-.194),coil);
-  shaft.lerp(v(-.25,.957,-.145),coil).normalize();
-  elbow.lerp(v(-.72,-.61,-.62),coil);
-  free.lerp(v(.17,.535+.31*unit(lookY),.627),coil);
-  freeElbow.lerp(v(.62,-.81,-.21),coil)
- }
  const grip=.561;
  if(aim&&stroke>0){
   let contact=localPoint(r,aim);
@@ -1192,6 +1189,25 @@ function pose(time,plan,r=rival){
   let fore=followLimb(mc,14,shoulder,hand,elbow,weight*(1-lock));
   followLimb(mc,18,freeShoulder,free,freeElbow,mc.weight);
   shaft.lerp(fore.normalize(),weight*(1-lock)*(high?.24:.31)).normalize()
+ }
+ // Build the ready arm from the shoulder outward. Using upper minus
+ // forearm as the bend pole reproduces the intended elbow in two-bone IK.
+ if(openArm>.001){
+  const incoming=state==='live'&&shot&&shot.incoming===r.home;
+  const overhead=incoming&&shot.point.y>1.96;
+  const rise=overhead?1-sweep(shot.contact-shot.elapsed,.32,1.05):0;
+  const draw=high?stroke:0;
+  let upper=v(-.94,-.117+.14*rise+.051*draw,-.64-.24*draw).setLength(.337);
+  let fore=v(-.046,.958,.32-.39*draw).setLength(.337);
+  hand.lerp(shoulder.clone().add(upper).add(fore),openArm);
+  elbow.lerp(upper.sub(fore).normalize(),openArm);
+  shaft.lerp(v(-.25,.965,.1-.4*draw),openArm).normalize();
+  // Point with a soft elbow, then fold the non-racket arm into the turn.
+  const reach=unit(.72*rise+.28*max(0,lookY));
+  const guide=v(.56,.04+.72*reach,.84).setLength(.337);
+  const lead=v(.019,.53+.47*reach,.74-.42*reach).setLength(.337);
+  free.lerp(freeShoulder.clone().add(guide).add(lead),openArm);
+  freeElbow.lerp(guide.sub(lead).normalize(),openArm)
  }
  // Preserve the measured wind-up; the slicing direction only appears at
  // impact. The hand travels across the strings in opposite directions.
@@ -1641,13 +1657,15 @@ function strideTick(r,dt){
  // Anchor them in world space while loaded. Start with a short pivot step.
  if(retreat){
   if(opening){
-   g.cycle=.32;g.tracks=g.feet.map(p=>({...p}));
+   g.cycle=.36;g.tracks=g.feet.map(p=>({...p}));
    g.active=-1;g.bankX=tx;g.bankZ=tz
   }
   g.bankX=damp(g.bankX,tx,23,dt);g.bankZ=damp(g.bankZ,tz,23,dt);
-  const stride=mix(.72,1.38,intensity),swingPart=.50+.18*intensity;
+  // Cover more ground per push. Let the trailing leg leave sooner at
+  // speed, keeping support travel near half a metre even on a long bound.
+  const stride=mix(.78,2.06,intensity),swingPart=.758;
   const prev=g.cycle;
-  g.cycle+=max(ds/stride,dt*1.46);
+  g.cycle+=max(ds/stride,dt*.96);
   for(let i=0;i<2;i++){
    const offset=i*.5,s=i*2-1,leg=g.feet[i];
    const phase=(g.cycle-offset+1)%1;
@@ -1655,26 +1673,26 @@ function strideTick(r,dt){
    const lastPhase=(prev-offset+1)%1;
    if(phase>=swingPart&&lastPhase>=swingPart)continue;
    if(Math.floor(prev-offset)<Math.floor(g.cycle-offset))Object.assign(g.tracks[i],leg);
-   const start=i===0&&g.cycle<1?.32:0;
-   const u=unit((phase-start)/(swingPart-start)),arc=sin(pi*u),q=ease(u);
+   const start=i===0&&g.cycle<1?.36:0;
+   const u=unit((phase-start)/(swingPart-start)),arc=sin(pi*u),q=mix(u,ease(u),.48);
    const src=g.tracks[i],lane=.12*max(0,-g.bankZ);
-   const reach=(i===0?.415:-.045)*mix(.68,1,intensity)+max(0,swingPart-phase)*stride;
+   const reach=(i===0?.387:-.02)*mix(.68,1,intensity)+max(0,swingPart-phase)*stride;
    leg.x=mix(src.x,x+g.bankX*reach+s*lane,q);
    leg.z=mix(src.z,z+g.bankZ*reach+s*.064,q);
-   leg.y=mix(src.y,0,q)+arc*(.046+.077*intensity);
+   leg.y=mix(src.y,0,q)+arc*(.046+.066*intensity);
    leg.pitch=mix(src.pitch,0,q)+arc*(.41-.63*u);
    leg.yaw=src.yaw+angleDiff((i===0?-1.09:-.43)-.21*g.bankX,src.yaw)*q;
    if(u>=1){leg.y=leg.pitch=0;if(speed>2.3)squeak(r.x*.25)}
   }
   g.pump=sin(tau*g.cycle);g.roll=.56*g.pump;
-  g.bob=.5-.5*cos(2*tau*(g.cycle-.33));
+  g.bob=.5-.5*cos(tau*(g.cycle-.12));
   return
  }
  if(closing){
   // Set the lower shoe down before handing off to ordinary strides.
   let i=+(g.feet[1].y>g.feet[0].y),lower=g.feet[1-i];
   lower.y=lower.pitch=0;
-  g.active=i;g.rest=true;g.src={...g.feet[i]};g.u=0;g.lift=.028;
+  g.active=i;g.rest=true;g.src={...g.feet[i]};g.u=0;g.lift=.012;
   g.heading=g.yaw;g.tx=tx;g.tz=tz
  }
  let span=.42+(tz<-.35?.315:.365)*intensity;
@@ -1690,7 +1708,11 @@ function strideTick(r,dt){
  }
  if(!running&&g.active===-1){
   let i=err(0)>err(1)?0:1;
-  if(err(i)>.022)start(i,true)
+  // A stable staggered stance is a valid finish. Avoid re-stepping
+  // just to match an exact idle pose before the overhead action.
+  const split=g.feet[1].z-g.feet[0].z;
+  if(loaded&&split>.28&&split<.91&&err(i)<.38)return;
+  if(err(i)>(loaded?.14:.062))start(i,true)
  }
  if(g.active===-1)return;
  let i=g.active,s=2*i-1,a=g.feet[i],b=g.feet[1-i],from=g.src;
