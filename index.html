@@ -1037,6 +1037,16 @@ function contactAxis(delta,bias,extension,grip){
  bias.addScaledVector(axis,-bias.dot(axis)).normalize();
  return axis.multiplyScalar(dot).addScaledVector(bias,sqrt(1-dot*dot)).normalize()
 }
+// Interpolate the shaft on a sphere. Normalizing a linear mix makes
+// long arcs whip fastest halfway through, especially after contact.
+function swingArc(from,to,amount){
+ if(amount<=0)return from;
+ to.normalize();
+ if(amount>=1)return from.copy(to);
+ const a=Math.acos(clamp(from.dot(to),-1,1));
+ if(a<.001||a>pi-.001)return from.lerp(to,amount).normalize();
+ return from.multiplyScalar(sin((1-amount)*a)/sin(a)).addScaledVector(to,sin(amount*a)/sin(a))
+}
 function pose(time,plan,r=rival){
  const {root,top,head,racketHead,legs,arms}=r,g=r.gait||initGait(r),m=limbMotion(r);
  const after=!plan&&r.follow>0;
@@ -1044,13 +1054,20 @@ function pose(time,plan,r=rival){
  const high=!!aim&&aim.y>2.04,level=aim?.y||0;
  const ready=high?sweep(t,-.68,-.205):sweep(t,-.32,-.074);
  const release=1-sweep(t,.133,.36),stroke=ready*release*(plan?.blend??1);
- const push=high?sweep(t,-.161,.073):sweep(t,-.126,.03);
+ // Use the same overhead preparation before the player picks a shot.
+ // Keep the late input window intact: only accelerate the final release
+ // for a smash, without restarting the wind-up on the click.
+ const overhead=r.home&&high&&action?.jump;
+ const smash=overhead&&style(after?r.lastKind:pending?.k)==='s';
+ const power=smash?(after?1:sweep(swing?.elapsed||0,0,min(.045,swing?.wind||.045))):0;
+ const bodyT=overhead&&!after?min(pending?0:-.064,action.t):t;
+ const push=overhead?sweep(bodyT,-.129,.047):high?sweep(t,-.161,.073):sweep(t,-.126,.03);
  const outer=r.home&&(action?.type==='china'||!action&&plan&&shot?.incoming&&high&&chooseFinish(shot)==='china');
  const cross=aim?clamp((aim.x-r.x)*(r.home?-1:1)*1.52,-1,1):0;
  const run=g.energy*(1-m.load),pump=-g.pump*run*(1-.84*g.side);
  const mc=r.mc=sampleTake(r,t,stroke,high);
- let yaw=(g.yaw-.149*pump)*(1-m.load)+m.turn;
- if(mc)yaw+=angleDiff(mc.pelvis,yaw)*mc.weight*(outer?.13:.37)*(1-run);
+ let yaw=((overhead&&bodyT<0?action.plantYaw:g.yaw)-.149*pump)*(1-m.load)+m.turn;
+ if(mc)yaw+=angleDiff(mc.pelvis,yaw)*mc.weight*(overhead?.07:outer?.13:.37)*(1-run);
  const turn=clamp(g.yaw*mix(.661,1.04,g.side),-1.49,1.03)*(1-m.load);
  // Keep the rear shoulder open from the first retreat until the throwing
  // elbow takes over. Let the recorded swing own the last part of the stroke.
@@ -1069,6 +1086,13 @@ function pose(time,plan,r=rival){
   let angle=p.yaw+angleDiff(s*.15+(extra.yaw||0),p.yaw)*load;
   let foot=v(mix(p.x-g.x,s*.236,load)+(extra.x||0),
     air+m.rise+p.y*(1-load)+(extra.y||0),mix(p.z-g.z,0,load)+(extra.z||0));
+  if(r.home&&action?.plants&&m.transfer<1){
+   const plant=action.plants[i],pin=1-m.transfer;
+   foot.x=mix(foot.x,plant.x,pin)+m.shiftX;
+   foot.z=mix(foot.z,plant.z,pin)+m.shiftZ;
+   foot.y=m.rise+plant.y*(1-sweep(action.t,action.start,action.start+.055))*pin;
+   angle+=angleDiff(plant.yaw,angle)*pin
+  }
   if(mc&&m.rise>.001&&!outer){
    let w=mc.weight*unit(m.rise/.17),j=mc.j;
    // Ankle separation and knee flexion from the take only affect the airborne
@@ -1086,15 +1110,22 @@ function pose(time,plan,r=rival){
   hip=min(hip,ankle.y+sqrt(max(.27,.887**2-horizontal)));
   return {foot,ankle,start,knee:yaw+angleDiff(angle,yaw)*.69+s*.057}
  });
- root.position.set(r.x,hip,r.z);r.pelvis.rotation.y=yaw;
+ root.position.set(r.x+(m.shiftX||0),hip,r.z+(m.shiftZ||0));r.pelvis.rotation.y=yaw;
  top.position.y=.015+.017*openArm+.028*extend;
- let torsoYaw=high?mix(outer?-.98:-1.21,outer?.25:.59,push):m.turn*.93+.13*push;
+ const coilBack=overhead?sweep(bodyT,-.27,-.152)*(1-sweep(bodyT,-.127,-.016)):0;
+ const finishTurn=power*sweep(t,-.069,.099)*(1-sweep(t,.115,.32));
+ let torsoYaw=overhead?mix(outer?-1.14:-1.31,outer?.43:.75,push)+.22*finishTurn:high?mix(outer?-.98:-1.21,outer?.25:.59,push):m.turn*.93+.13*push;
  let tilt=high?mix(-.131,.33,sweep(t,-.074,.137)):.284+.27*low+.105*m.reach;
  let bank=high?clamp(-.073-.244*cross,-.228,.092)*(.65+.35*sin(pi*push)):m.bank;
+ if(overhead){
+  // The sternum opens against the hip turn, then folds over the lead leg.
+  tilt=.155*(m.preload||0)-.254*coilBack+.29*sweep(bodyT,-.058,.105)+.253*finishTurn;
+  bank=.092*coilBack+clamp(-.181-.148*cross,-.32,-.092)*sweep(bodyT,-.124,-.004)*(1-sweep(t,.043,.211));
+ }
  top.rotation.set(mix(mix(.232+.084*run*cos(turn),.038,g.side),tilt,stroke),
   mix(.06*(1-run)+turn+.116*pump,torsoYaw,stroke),
   mix(-sin(turn)*.049*run+.022*g.roll*run,bank,stroke),'ZXY');
- if(mc)top.quaternion.slerp(mc.chest,mc.weight*(high?(outer?.46:.56):.87));
+ if(mc)top.quaternion.slerp(mc.chest,mc.weight*(overhead?.17:high?(outer?.46:.56):.87));
  skinTorso(r,mc);
  // Stabilise the gaze in court space while the shoulders turn underneath.
  let gaze=localPoint(r,bird.position).sub(head.position.clone().applyEuler(top.rotation));
@@ -1118,7 +1149,7 @@ function pose(time,plan,r=rival){
  r.cast.position.set(r.x+.65,.008,r.z+.74);
  legs.forEach((l,i)=>{
   let {foot,ankle,start,knee}=feet[i];
-  l.contact.position.set(r.x+(r.home?-1:1)*foot.x,.014,r.z+(r.home?-1:1)*foot.z);
+  l.contact.position.set(root.position.x+(r.home?-1:1)*foot.x,.014,root.position.z+(r.home?-1:1)*foot.z);
   l.contact.material.opacity=.85*exp(-12*foot.y);
   foot.y-=hip;ankle.y-=hip;l.foot.position.copy(foot);
   let pole=v(sin(knee),0,cos(knee));
@@ -1152,18 +1183,38 @@ function pose(time,plan,r=rival){
   if(high){
    let drive=sweep(t,-.158,-.06),finish=sweep(t,.042,.182);
    // Carry angular speed through contact instead of easing to a stop on the cork.
-   let snap=unit((t+.094)/.094)**1.87,through=1-(1-unit(t/.09))**1.76;
+   let snap=unit((t+.094)/.094)**(1.87+.49*power),through=1-(1-unit(t/.09))**1.76;
+   // Transport the loaded hand and elbow with the hitting shoulder.
+   // Release the wrist last and meet the exact shuttle position via IK.
    let impact=contactAxis(contact.clone().sub(shoulder),v(.48,.07,-.71),.657,grip);
    let wrist=contact.clone().addScaledVector(impact,-grip);
    let compact=style(after?r.lastKind:pending?.k||shot?.k)==='l';
    let prep=v(-.434,.834,-.321).lerp(v(-.38,1.043,-.134),drive);
    let arc=v(-.21,.942,-.302).lerp(v(-.265,.19,-.915),sweep(t,-.181,-.093)).normalize();
-   prep.lerp(wrist,snap**.76);arc.lerp(impact,snap).normalize();
+   if(overhead){
+    const lead=sweep(t,-.132,-.042);
+    prep.copy(shoulder).add(v(-.281,.332,-.231).lerp(v(-.198,.494,.012),lead));
+    arc.set(-.28,.87,-.44).lerp(v(-.16,.038,-.987),sweep(t,-.197,-.082)).normalize()
+   }
+   prep.lerp(wrist,snap**.76);
+   if(overhead)swingArc(arc,impact,snap);
+   else arc.lerp(impact,snap).normalize();
    let follow=v(-.098,.692,.718),across=v(compact?.046:.204,compact?.414:.208,.542);
+   if(smash){
+    follow.lerp(v(-.041,.617,.844),power);
+    across.lerp(v(.335,.103,.435),power)
+   }
    prep.lerp(follow,through).lerp(across,finish);
-   arc.lerp(v(.377,compact?.13:-.348,.867),through).lerp(v(.768,-.596,.237),finish).normalize();
+   let exitAxis=v(.377,compact?.13:-.348,.867);
+   if(overhead)swingArc(arc,exitAxis,1-(1-unit(t/.105))**1.55);
+   else arc.lerp(exitAxis,through);
+   arc.lerp(v(.768,-.596,.237),finish).normalize();
    hand.lerp(prep,stroke);shaft.lerp(arc,stroke).normalize();
    let guide=v(-1,.01,-.23).lerp(v(-.95,.38,.52),drive).lerp(v(-.96,-.28,-.36),snap).lerp(v(-.69,-1,-.34),through);
+   if(overhead){
+    guide.set(-.93,.09,-.29).lerp(v(-.65,.39,.86),sweep(t,-.141,-.044));
+    guide.lerp(v(-.93,-.16,.16),snap).lerp(v(-.57,-1,-.29),through)
+   }
    elbow.lerp(guide,stroke);
    let lift=v(.168,.912,.58).lerp(v(.293,.346,.372),sweep(t,-.145,.013)).lerp(v(.486,.211,-.044),through);
    free.lerp(lift,stroke);freeElbow.lerp(v(.56,-.73,-.326),stroke)
@@ -1185,9 +1236,9 @@ function pose(time,plan,r=rival){
   // The recorded wrist leads the shot; solve for the live shuttle only in
   // the short contact interval. The other arm stays on the measured track.
   let lock=1-ease(abs(t)/(t<0?.087:.107));
-  let weight=mc.weight*(high&&outer?.81:1);
+  let weight=mc.weight*(overhead?.39-.24*power:high&&outer?.81:1);
   let fore=followLimb(mc,14,shoulder,hand,elbow,weight*(1-lock));
-  followLimb(mc,18,freeShoulder,free,freeElbow,mc.weight);
+  followLimb(mc,18,freeShoulder,free,freeElbow,mc.weight*(overhead?.52:1));
   shaft.lerp(fore.normalize(),weight*(1-lock)*(high?.24:.31)).normalize()
  }
  // Build the ready arm from the shoulder outward. Using upper minus
@@ -1810,9 +1861,12 @@ function chooseFinish(f){
 function startFootAction(f){
  let type=chooseFinish(f),jump=['china','malay','switch'].includes(type);
  let side=type==='malay'?-1:type==='china'?1:Math.sign(f.point.x-me.x||1);
- action={type,jump,side,t:max(-.29,f.elapsed-f.contact),duration:jump?.36:.32,
+ action={type,jump,side,plantYaw:me.gait.yaw,t:max(-.29,f.elapsed-f.contact),duration:jump?.36:.32,
   start:min(-.04,max(-.29,f.elapsed-f.contact)),x:me.x,z:me.z,tx:f.destination.x,tz:f.destination.z,
   height:jump?clamp(f.point.y-2.46+(type==='china'?.035:0),.13,.292):0,hit:false};
+ // Keep the actual support points through knee flexion, not a fixed
+ // jump stance. Only reposition the shoes once the player is airborne.
+ if(jump)action.plants=me.gait.feet.map(p=>({...p,x:p.x-me.gait.x,z:p.z-me.gait.z}));
  stepLabel=type;stepHold=.82;f.launched=true
 }
 function finishAtContact(){
@@ -1839,7 +1893,7 @@ function locomotion(f,dt){
  let retreat=incoming&&dz>0&&!pending;
  if(retreat){
   f.plant=f.guided=false;
-  if(action&&!action.hit&&action.t<-(action.jump?.194:.18)){
+  if(action&&!action.hit&&!action.backPlant&&action.t<-(action.jump?.166:.18)){
    action=null;stepHold=0;f.launched=false
   }
  }
@@ -1849,6 +1903,12 @@ function locomotion(f,dt){
   let remaining=f.contact-f.elapsed;
   f.still=dist<.22?f.still+real:0;
   if(retreat){
+   // Holding back at the limit still gives a planted foot. Begin loading
+   // there, and only commit the forward transfer when the shot is chosen.
+   if(!f.launched&&f.k==='k'&&remaining>0&&remaining<.284&&
+      r.z>backStop-.035&&dist<1.07&&(!dx||abs(tx)<.53||dx*tx>0)){
+    startFootAction(f);action.backPlant=true
+   }
    // Preserve diagonal footwork guidance without braking along the baseline.
    if(dx&&dx*tx>0&&tz>.1&&cosAngle>.55){
     dx=mix(dx,tx/dist,.65);dz=mix(dz,tz/dist,.65)
@@ -1907,11 +1967,16 @@ function locomotion(f,dt){
  if(boost>0)speed*=1.76;
  let locked=action&&action.t<(action.jump?.184:.099);
  if(locked){
-  let a=action,drive=a.jump?max(a.start,-.197):a.start;
+  let a=action,drive=a.jump?max(a.start,-.166):a.start;
   let u=unit((a.t-drive)/-drive),stride=a.jump?ease(u):ease((u-.14)/.86);
   // Keep the lateral push moving into the landing instead of teleporting the root.
   if(a.t>0&&a.type==='china')stride+=.17*ease(a.t/.16);
-  r.x=mix(a.x,a.tx,stride);r.z=mix(a.z,a.tz,stride);r.vx=r.vz=0;
+  let forward=stride;
+  if(a.backPlant){
+   if(pending&&a.commit==null)a.commit=min(-.05,a.t-dt);
+   forward=a.commit==null?0:ease((a.t-a.commit)/-a.commit)
+  }
+  r.x=mix(a.x,a.tx,stride);r.z=mix(a.z,a.tz,forward);r.vx=r.vz=0;
  }else{
   let response=braking?54:moving?25:37;
   if(action)speed*=mix(.45,1,ease((action.t-.135)/.19));
@@ -1944,27 +2009,38 @@ function limbMotion(r){
  let left=m.legs[1],right=m.legs[0];
  m.load=load*recover;
  if(a.jump){
-  let u=unit((t+.194)/.376),air=4*u*(1-u),swap=ease((t+.123)/.207);
+  // The rear leg loads before the feet leave the ground. The pelvis
+  // leads the upper trunk, and the feet exchange under the turning hips.
+  const takeoff=-.166, landing=.182, u=unit((t-takeoff)/(landing-takeoff));
+  const drive=ease((t+.205)/.179),swap=ease((t+.153)/.215);
+  let air=4*u*(1-u);
   // A click after a long manual run may leave less time for take-off.
-  if(t<0&&a.start>-.194)air*=ease((t-a.start)/-a.start);
+  if(t<0&&a.start>takeoff)air*=ease((t-a.start)/-a.start);
+  const preload=ease((t-a.start)/.066)*(1-ease((t+.218)/.067));
+  const toe=ease((t+.221)/.067)*(1-ease((t+.144)/.081));
   let impact=sin(pi*unit((t-.181)/.176));
   m.rise=a.height*air;
-  m.drop=.084*sin(pi*unit((t-a.start)/max(.08,-.184-a.start)))+.102*impact;
+  m.drop=.157*preload+.137*impact;
+  m.preload=preload;
+  m.transfer=ease((t-takeoff)/.078);
+  m.shiftX=(a.type==='china'?.082:.048)*preload;
+  m.shiftZ=.086*preload;
+
   if(a.type==='china'){
-   m.turn=m.load*mix(-.91,-.085,swap);
+   m.turn=m.load*mix(-1.02,.16,drive);
    right.x=-.103*m.load;right.z=-.105*m.load;right.y=.019*air;
    left.x=.038*m.load;left.z=.109*m.load;left.y=.132*air;
-   right.yaw=-.48*m.load;left.yaw=-.31*m.load
+   right.yaw=mix(-.86,-.22,drive)*m.load;left.yaw=mix(-.37,.22,drive)*m.load
   }else{
    let malay=a.type==='malay';
-   m.turn=m.load*mix(malay?-1.19:-1.09,.52,swap);
+   m.turn=m.load*mix(malay?-1.23:-1.14,.61,drive);
    let sweep=malay?.41:.34;
    right.z=m.load*mix(-.295,sweep,swap);left.z=m.load*mix(.242,-.326,swap);
    right.y=.097*air*swap;left.y=.173*air*(1-swap)+.062*air*swap;
    right.x=.082*m.load;left.x=-.045*m.load;
    right.yaw=-.66*m.load*(1-swap);left.yaw=.61*m.load*swap
   }
-  right.pitch=.29*air*(1-swap);left.pitch=.42*air*swap
+  right.pitch=.33*toe+.29*air*(1-swap);left.pitch=.18*toe+.42*air*swap
  }else{
   let lunge=a.type==='lunge',w=ease((t-a.start)/max(.06,-a.start-.015))*recover;
   m.reach=w;m.drop=(lunge?.211:.12)*w;
