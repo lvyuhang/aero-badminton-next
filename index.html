@@ -1047,11 +1047,12 @@ function pose(time,plan,r=rival){
  const push=high?sweep(t,-.161,.073):sweep(t,-.126,.03);
  const outer=r.home&&(action?.type==='china'||!action&&plan&&shot?.incoming&&high&&chooseFinish(shot)==='china');
  const cross=aim?clamp((aim.x-r.x)*(r.home?-1:1)*1.52,-1,1):0;
- const run=g.energy*(1-m.load),pump=-g.pump*run;
+ const run=g.energy*(1-m.load),pump=-g.pump*run*(1-.84*g.side);
  const mc=r.mc=sampleTake(r,t,stroke,high);
  let yaw=(g.yaw-.149*pump)*(1-m.load)+m.turn;
  if(mc)yaw+=angleDiff(mc.pelvis,yaw)*mc.weight*(outer?.13:.37)*(1-run);
- const turn=clamp(g.yaw*.661,-1.03,1.03)*(1-m.load);
+ const turn=clamp(g.yaw*mix(.661,1.04,g.side),-1.49,1.03)*(1-m.load);
+ const coil=g.side*(1-m.load)*(1-stroke);
  const low=aim?unit((1.47-level)/1.13)*stroke:0;
  let air=!r.home&&high?max(0,level-2.395)*max(0,1-((t+.011)/.192)**2):0;
  let base=.837+.009*sin(time*3)-.052*run+.044*g.bob*run;
@@ -1082,13 +1083,13 @@ function pose(time,plan,r=rival){
  });
  root.position.set(r.x,hip,r.z);r.pelvis.rotation.y=yaw;
  top.position.y=.015;
- let torsoYaw=high?mix(outer?-.78:-1.04,outer?.25:.59,push):m.turn*.93+.13*push;
+ let torsoYaw=high?mix(outer?-.98:-1.21,outer?.25:.59,push):m.turn*.93+.13*push;
  let tilt=high?mix(-.052,.33,sweep(t,-.112,.116)):.284+.27*low+.105*m.reach;
  let bank=high?clamp(-.073-.244*cross,-.228,.092)*(.65+.35*sin(pi*push)):m.bank;
  top.rotation.set(mix(.232+.084*run*cos(turn),tilt,stroke),
   mix(.06*(1-run)+turn+.116*pump,torsoYaw,stroke),
   mix(-sin(turn)*.117*run+.029*g.roll*run,bank,stroke),'ZXY');
- if(mc)top.quaternion.slerp(mc.chest,mc.weight*(high?(outer?.57:.81):.87));
+ if(mc)top.quaternion.slerp(mc.chest,mc.weight*(high?(outer?.49:.69):.87));
  skinTorso(r,mc);
  // Stabilise the gaze in court space while the shoulders turn underneath.
  let gaze=localPoint(r,bird.position).sub(head.position.clone().applyEuler(top.rotation));
@@ -1138,6 +1139,14 @@ function pose(time,plan,r=rival){
  let free=v(.345,.332-.07*pump,.415-.122*run-.197*pump).applyAxisAngle(up,orient);
  let shaft=v(-.35,.85,.38).normalize().applyAxisAngle(up,orient);
  let elbow=v(-.36,-.86,-.53).applyAxisAngle(up,orient),freeElbow=v(.37,-1,-.51).applyAxisAngle(up,orient);
+ // Carry the racket by the rear shoulder while the free arm tracks the bird.
+ if(coil>.001){
+  hand.lerp(v(-.34,.695,-.194),coil);
+  shaft.lerp(v(-.25,.957,-.145),coil).normalize();
+  elbow.lerp(v(-.72,-.61,-.62),coil);
+  free.lerp(v(.17,.535+.31*unit(lookY),.627),coil);
+  freeElbow.lerp(v(.62,-.81,-.21),coil)
+ }
  const grip=.561;
  if(aim&&stroke>0){
   let contact=localPoint(r,aim);
@@ -1203,6 +1212,10 @@ function pose(time,plan,r=rival){
  for(let [i,joint,palm,pole] of [[0,shoulder,hand,elbow],[1,freeShoulder,free,freeElbow]]){
   let a=arms[i];a.hand.position.copy(palm);
   bend(a,joint,palm,pole,.337)
+ }
+ if(state==='ready'&&r===(server?rival:me)){
+  arms[1].hand.getWorldPosition(bird.position);
+  bird.position.y+=.037
  }
  cacheRig(r,mc,shoulder,freeShoulder)
 }
@@ -1592,7 +1605,7 @@ function courtFX(scale){
 const angleDiff=(to,from)=>Math.atan2(sin(to-from),cos(to-from));
 function initGait(r){
  let d=r.home?-1:1,x=r.x*d,z=r.z*d;
- return r.gait={x,z,yaw:0,roll:0,bob:0,pump:0,active:-1,u:0,rest:true,energy:0,
+ return r.gait={x,z,yaw:0,side:0,hold:0,retreat:false,roll:0,bob:0,pump:0,active:-1,u:0,rest:true,energy:0,
   feet:[-1,1].map(s=>({x:x+s*.222,z:z+s*.068,y:0,yaw:s*.14,pitch:0}))}
 }
 function strideTick(r,dt){
@@ -1603,20 +1616,67 @@ function strideTick(r,dt){
  let speed=ds/max(.0001,dt),running=speed>.58;
  let tx=dx/(ds||1),tz=dz/(ds||1),intensity=unit(speed/4);
  let heading=running?Math.atan2(tx,tz):0;
- // Backpedal on straight retreats. Turn side-on and look back over the shoulder
- // on diagonal retreats. Keep the same pivot through small changes of direction.
- if(tz<-.35&&r.home&&shot?.incoming&&shot.k==='k')heading=tx<-.35?-1.42:-.94;
- else if(tz<-.91)heading=-.54;
+ // Orient to the shuttle independently of the route. A right-hander
+ // opens the racket hip back and keeps the left shoulder toward the net.
+ let feed=state==='live'&&shot&&shot.incoming===!!r.home?shot:null;
+ let high=feed&&feed.point.y>1.96&&feed.contact>feed.elapsed;
+ let prepare=high&&Math.hypot(feed.point.x-r.x,feed.point.z-r.z)<1.62;
+ let striking=r.home?!!action:!!r.follow;
+ let retreat=running&&!striking&&tz<(g.retreat?-.22:-.42);
+ let opening=retreat&&!g.retreat,closing=!retreat&&g.retreat;
+ if(retreat)g.hold=.22;
+ else if(running||striking||state==='point'||state==='end')g.hold=0;
+ else g.hold=max(0,g.hold-dt);
+ g.retreat=retreat;
+ const loaded=!striking&&(retreat||g.hold>0||prepare&&!running);
+ g.side=damp(g.side,loaded?1:0,loaded?16:14,dt);
+ // A small directional bias lets both rear corners share the same pivot.
+ if(loaded)heading=retreat?-1.31-.23*tx:-1.20;
  else heading=clamp(heading,-2.24,2.24);
- // Keep the outside foot loaded when the player arrives early under a clear.
- let prepare=r.home&&state==='live'&&shot?.incoming&&shot.k==='k'&&
-  shot.contact>shot.elapsed&&Math.hypot(shot.destination.x-r.x,shot.destination.z-r.z)<1.42;
- let sideOn=prepare&&(action?.type||chooseFinish(shot))!=='china';
- let sx=prepare?(sideOn?.176:.283):.222,sz=prepare?(sideOn?.264:.106):.068;
- if(!running&&prepare)heading=sideOn?-.886:-.422;
+ let sx=mix(.222,.128,g.side),sz=mix(.068,.284,g.side);
  g.energy=damp(g.energy,running?intensity:0,18,dt);
- g.yaw=damp(g.yaw,heading,running?15:12,dt);
+ g.yaw=damp(g.yaw,heading,loaded?17:running?15:12,dt);
  if(!running&&abs(g.yaw)<.005)g.yaw=0;
+ // The two shoes have overlapping swing phases during a fast chasse.
+ // Anchor them in world space while loaded. Start with a short pivot step.
+ if(retreat){
+  if(opening){
+   g.cycle=.32;g.tracks=g.feet.map(p=>({...p}));
+   g.active=-1;g.bankX=tx;g.bankZ=tz
+  }
+  g.bankX=damp(g.bankX,tx,23,dt);g.bankZ=damp(g.bankZ,tz,23,dt);
+  const stride=mix(.72,1.38,intensity),swingPart=.50+.18*intensity;
+  const prev=g.cycle;
+  g.cycle+=max(ds/stride,dt*1.46);
+  for(let i=0;i<2;i++){
+   const offset=i*.5,s=i*2-1,leg=g.feet[i];
+   const phase=(g.cycle-offset+1)%1;
+   if(g.cycle<offset)continue;
+   const lastPhase=(prev-offset+1)%1;
+   if(phase>=swingPart&&lastPhase>=swingPart)continue;
+   if(Math.floor(prev-offset)<Math.floor(g.cycle-offset))Object.assign(g.tracks[i],leg);
+   const start=i===0&&g.cycle<1?.32:0;
+   const u=unit((phase-start)/(swingPart-start)),arc=sin(pi*u),q=ease(u);
+   const src=g.tracks[i],lane=.12*max(0,-g.bankZ);
+   const reach=(i===0?.415:-.045)*mix(.68,1,intensity)+max(0,swingPart-phase)*stride;
+   leg.x=mix(src.x,x+g.bankX*reach+s*lane,q);
+   leg.z=mix(src.z,z+g.bankZ*reach+s*.064,q);
+   leg.y=mix(src.y,0,q)+arc*(.046+.077*intensity);
+   leg.pitch=mix(src.pitch,0,q)+arc*(.41-.63*u);
+   leg.yaw=src.yaw+angleDiff((i===0?-1.09:-.43)-.21*g.bankX,src.yaw)*q;
+   if(u>=1){leg.y=leg.pitch=0;if(speed>2.3)squeak(r.x*.25)}
+  }
+  g.pump=sin(tau*g.cycle);g.roll=.56*g.pump;
+  g.bob=.5-.5*cos(2*tau*(g.cycle-.33));
+  return
+ }
+ if(closing){
+  // Set the lower shoe down before handing off to ordinary strides.
+  let i=+(g.feet[1].y>g.feet[0].y),lower=g.feet[1-i];
+  lower.y=lower.pitch=0;
+  g.active=i;g.rest=true;g.src={...g.feet[i]};g.u=0;g.lift=.028;
+  g.heading=g.yaw;g.tx=tx;g.tz=tz
+ }
  let span=.42+(tz<-.35?.315:.365)*intensity;
  function start(i,settle){
   g.active=i;g.u=0;g.src={...g.feet[i]};g.rest=settle;g.span=span;g.tx=tx;g.tz=tz;g.heading=heading;
@@ -1650,7 +1710,7 @@ function strideTick(r,dt){
  let px=x+g.tx*lead+s*(running?half*cos(yaw):sx),pz=z+g.tz*lead+s*(running?-half*sin(yaw):sz);
  a.x=mix(from.x,px,q);a.z=mix(from.z,pz,q);
  a.y=mix(from.y,0,q)+arc*g.lift*(1.15-.42*u);
- a.yaw=from.yaw+angleDiff(yaw*(running?1:.8)+s*(running?.049:.14),from.yaw)*q;
+ a.yaw=from.yaw+angleDiff(yaw*(running?1:.8-.26*g.side)+s*(running?.049:.14),from.yaw)*q;
  a.pitch=mix(from.pitch,0,q)+arc*(running?(tz<-.35?.43:.84)-.78*u:.12);
  // Pitch up off the heel, then reach forward and flatten the sole for contact.
  let phase=s*cos(pi*u);
@@ -1676,7 +1736,7 @@ function landFeet(r,m){
   p.yaw+=angleDiff(s*.15+(extra.yaw||0),p.yaw)*m.load;
   p.pitch*=1-m.load
  }
- g.active=-1;g.energy=g.yaw=g.pump=g.roll=g.bob=0;
+ g.active=-1;g.retreat=false;g.side=g.hold=0;g.energy=g.yaw=g.pump=g.roll=g.bob=0;
  if(g.feet[1].y>.02){
   g.active=1;g.rest=true;g.src={...g.feet[1]};g.lift=.025;g.u=0
  }
@@ -1869,13 +1929,13 @@ function limbMotion(r){
   m.rise=a.height*air;
   m.drop=.084*sin(pi*unit((t-a.start)/max(.08,-.184-a.start)))+.102*impact;
   if(a.type==='china'){
-   m.turn=m.load*mix(-.43,-.085,swap);
+   m.turn=m.load*mix(-.91,-.085,swap);
    right.x=-.103*m.load;right.z=-.105*m.load;right.y=.019*air;
    left.x=.038*m.load;left.z=.109*m.load;left.y=.132*air;
    right.yaw=-.48*m.load;left.yaw=-.31*m.load
   }else{
    let malay=a.type==='malay';
-   m.turn=m.load*mix(malay?-.96:-.82,.52,swap);
+   m.turn=m.load*mix(malay?-1.19:-1.09,.52,swap);
    let sweep=malay?.41:.34;
    right.z=m.load*mix(-.295,sweep,swap);left.z=m.load*mix(.242,-.326,swap);
    right.y=.097*air*swap;left.y=.173*air*(1-swap)+.062*air*swap;
@@ -1897,7 +1957,7 @@ function limbMotion(r){
  return m
 }
 function stepUI(){
- let label=stepTitles[stepLabel]||'准备';
+ let label=me.gait?.retreat&&!action?'侧身后退':stepTitles[stepLabel]||'准备';
  if($('stepName').textContent!==label)$('stepName').textContent=label;
  $('stepName').classList.toggle('special',!!action||stepHold>0);
  for(let e of $('pad').children)e.classList.toggle('held',!!arrows[e.dataset.dir]);
